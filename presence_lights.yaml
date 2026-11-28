@@ -5,8 +5,8 @@ blueprint:
 
     **How it works:**
     - **On:** as soon as *any* sensor detects someone, but only after sunset, or during the day when the weather is bad (optional). You can also let it turn on at any time of day
-    - **Off:** once *every* sensor has been clear for the off delay (5 minutes by default)
-    - **Never stuck on:** turning off doesn't depend on the time or the weather, so lights that came on at night or in the rain still turn off after sunrise or when the rain stops
+    - **Off:** once *every* sensor has been clear for the off delay (5 minutes by default). Anyone detected during the countdown cancels it
+    - **Never stuck on:** turning off doesn't depend on the time or the weather, so lights that came on at night or in the rain still turn off after sunrise or when the rain stops. A sensor that goes offline counts as clear, and the countdown starts over after a Home Assistant restart or automation reload
 
     **Bad weather (optional):** pick a weather entity and choose which conditions count as dark enough, such as rain, snow or hail. The weather is only checked when someone arrives.
 
@@ -78,36 +78,39 @@ max_exceeded: silent
 
 variables:
   presence_sensors: !input presence_sensors
-  off_delay: !input off_delay
   only_when_dark: !input only_when_dark
   weather_entity: !input weather_entity
   bad_weather_states: !input bad_weather_states
-  off_delay_seconds: >-
-    {{ (off_delay.hours | default(0) | int) * 3600
-       + (off_delay.minutes | default(0) | int) * 60
-       + (off_delay.seconds | default(0) | int) }}
 
 triggers:
   - trigger: state
     entity_id: !input presence_sensors
     to: "on"
     id: presence
-  # Also fires when a sensor drops to unavailable/unknown, so an offline
-  # camera can't leave the light stuck on.
+  # Any sensor leaving "on", including dropping to unavailable/unknown, so an
+  # offline camera can't leave the lights stuck on.
   - trigger: state
     entity_id: !input presence_sensors
-    to:
-      - "off"
-      - unavailable
-      - unknown
-    for: !input off_delay
+    from: "on"
     id: clear
+  # A restart or automation reload cancels a running off countdown, so start
+  # it again if nobody is there.
+  - trigger: homeassistant
+    event: start
+    id: recheck
+  - trigger: event
+    event_type: automation_reloaded
+    id: recheck
 
 conditions: []
 
 actions:
-  - choose:
-      - conditions:
+  - if:
+      - alias: Someone is there
+        condition: template
+        value_template: "{{ presence_sensors | select('is_state', 'on') | list | count > 0 }}"
+    then:
+      - if:
           - condition: trigger
             id: presence
           - condition: template
@@ -116,19 +119,12 @@ actions:
               {% set bad_weather = weather_entity not in ['', none]
                  and states(weather_entity) in bad_weather_states %}
               {{ (not only_when_dark) or dark or bad_weather }}
-        sequence:
+        then:
           - action: homeassistant.turn_on
             target: !input target_lights
-      - conditions:
-          - condition: trigger
-            id: clear
-          - alias: No sensor is on, and none changed state within the off delay
-            condition: template
-            value_template: >-
-              {% set sensors = expand(presence_sensors) %}
-              {% set cutoff = now() - timedelta(seconds=(off_delay_seconds | int) - 2) %}
-              {{ sensors | selectattr('state', 'eq', 'on') | list | count == 0
-                 and sensors | selectattr('last_changed', 'gt', cutoff) | list | count == 0 }}
-        sequence:
-          - action: homeassistant.turn_off
-            target: !input target_lights
+      - stop: Someone is there
+  # Nobody is there. mode: restart cancels this countdown as soon as any
+  # sensor detects someone again.
+  - delay: !input off_delay
+  - action: homeassistant.turn_off
+    target: !input target_lights
